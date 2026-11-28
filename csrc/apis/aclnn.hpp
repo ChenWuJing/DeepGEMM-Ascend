@@ -8,7 +8,15 @@
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_addmm.h>
-#include <aclnnop/aclnn_gemm_syrk.h>
+#if defined(__has_include)
+#  if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+#    include <aclnnop/aclnn_gemm_syrk.h>
+#    define DG_HAS_ACLNN_GEMM_SYRK 1
+#  endif
+#endif
+#ifndef DG_HAS_ACLNN_GEMM_SYRK
+#  define DG_HAS_ACLNN_GEMM_SYRK 0
+#endif
 
 #include <deep_jit/backend/ascend/driver.hpp>
 #include <deep_jit/utils/exception.hpp>
@@ -262,6 +270,7 @@ inline constexpr auto aclnn_bf16_gemm_tn = aclnn_bf16_gemm<true, true>;
 inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
 
 // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
+#if DG_HAS_ACLNN_GEMM_SYRK
 static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
     DJ_HOST_ASSERT(d.dim() == a.dim());
@@ -302,6 +311,12 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     d.zero_();
     DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
 }
+#else
+static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+    (void) a; (void) d;
+    DJ_HOST_ASSERT(false, "batched_syrk requires a CANN toolkit providing aclnnGemmSyrk");
+}
+#endif
 
 static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
     for (const auto& tensor : {a, b, d})

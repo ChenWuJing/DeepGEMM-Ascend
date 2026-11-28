@@ -143,8 +143,6 @@ from .mega import (
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
-    fp4_fp4_mega_moe,
-    fp4_fp4_l1_mega_moe,
 )
 
 # Experimental kernels

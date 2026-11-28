@@ -712,7 +712,15 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
             }
         };
-        if (valid_m <= 128)
+        // The M=128 tiling uses MAD_K=256 (MAD_M=128), so the final K chunk must
+        // still be a multiple of 256. Both GEMMs go through this same site and the
+        // shared-expert pipeline keeps one physical stride, so require both K dims to
+        // be 256-compatible; otherwise use the M=256 tiling (MAD_K=128), which handles
+        // 128-aligned tails such as intermediate_hidden=640.
+        constexpr bool kKAlignedForM128 =
+            (config.hidden % MMAConfig<128>::MAD_K == 0) and
+            (config.intermediate_hidden % MMAConfig<128>::MAD_K == 0);
+        if (valid_m <= 128 and kKAlignedForM128)
             compute.template operator()<128>();
         else
             compute.template operator()<BLOCK_M>();

@@ -712,7 +712,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
             }
         };
-        if (valid_m <= 128)
+        // M=128 tiling uses MAD_K=256, so the final K chunk must be a multiple of 256;
+        // require both GEMMs to be compatible (shared pipeline keeps one stride).
+        constexpr bool kKAlignedForM128 =
+            (kConfig.hidden % MMAConfig<128>::MAD_K == 0) and
+            (kConfig.intermediate_hidden % MMAConfig<128>::MAD_K == 0);
+        if (valid_m <= 128 and kKAlignedForM128)
             compute.template operator()<128>();
         else
             compute.template operator()<BLOCK_M>();
@@ -1066,9 +1071,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         } else if (not is_shared) {
             publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
         } else {
-            const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
+            constexpr uint32_t kLocalDomains = num_locality_domains(
+                kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
+                kConfig.get_num_shared_linear1_n_blocks());
+            constexpr uint32_t kCoresPerDomain = kNumAICores / kLocalDomains;
+            const uint32_t local_n = num_n_blocks / kLocalDomains;
             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
-            if (local_task_idx + kNumAICoresPerDomain >= num_shared_m_blocks * local_n)
+            if (local_task_idx + kCoresPerDomain >= num_shared_m_blocks * local_n)
                 publish_block_progress(layout::kLinear2Ready, 0);
         }
         epi.phase = sched::BlockPhase::kNone;
@@ -1225,8 +1234,11 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(kConfig.hidden / BLOCK_N <= UINT8_MAX and
                   kConfig.intermediate_hidden / (BLOCK_N / 2) <= UINT8_MAX and
                   kConfig.shared_intermediate_hidden / (BLOCK_N / 2) <= UINT8_MAX);
-    static_assert((kConfig.hidden / BLOCK_N) % kNumLocalityDomains == 0 and
-                  (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
+    constexpr uint32_t kLocalDomainsForAssert = num_locality_domains(
+        kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
+        kConfig.get_num_shared_linear1_n_blocks());
+    static_assert((kConfig.hidden / BLOCK_N) % kLocalDomainsForAssert == 0 and
+                  (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kLocalDomainsForAssert == 0);
 
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
     asc_init();

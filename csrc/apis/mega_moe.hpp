@@ -34,9 +34,10 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     DJ_HOST_ASSERT(num_shared_experts <= 2);
-    DJ_HOST_ASSERT(hidden > 0 and hidden % (layout::BLOCK_N * kNumLocalityDomains) == 0);
+    DJ_HOST_ASSERT(hidden > 0 and hidden % layout::BLOCK_N == 0);
+    // 128 granularity: a single locality domain is used when the N-block count is odd
     DJ_HOST_ASSERT(intermediate_hidden >= 512 and
-                   intermediate_hidden % layout::BLOCK_N == 0);
+                   intermediate_hidden % (layout::BLOCK_N / 2) == 0);
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,

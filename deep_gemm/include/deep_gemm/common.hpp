@@ -70,14 +70,6 @@ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
 inline constexpr uint32_t kNumLocalityDomains = 2;
 inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
 
-// A shape may need a single domain when an odd number of N-blocks cannot be
-// split evenly (e.g. intermediate_hidden=640 -> 5 blocks of BLOCK_N/2).
-constexpr __aicore__ uint32_t num_locality_domains(uint32_t n_blocks_a, uint32_t n_blocks_b,
-                                        uint32_t n_blocks_c) {
-    return (n_blocks_a % 2 == 0 and n_blocks_b % 2 == 0 and n_blocks_c % 2 == 0)
-        ? kNumLocalityDomains : 1u;
-}
-
 inline constexpr uint32_t L1SizeBytes = 512 * 1024;   // L1 per core
 inline constexpr uint32_t L0ASizeBytes = 64 * 1024;   // L0A
 inline constexpr uint32_t L0BSizeBytes = 64 * 1024;   // L0B

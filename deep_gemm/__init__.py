@@ -164,7 +164,8 @@ from .locality_domain import (
 # TileLang kernel implementations
 try:
     from .tilelang_ops import tf32_hc_prenorm_gemm
-except ImportError:  # optional dependency
+except ImportError:
     tf32_hc_prenorm_gemm = None
+
 
 _C.init(__version__, get_library_root_path())

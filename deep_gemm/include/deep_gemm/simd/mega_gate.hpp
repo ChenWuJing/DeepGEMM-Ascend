@@ -210,7 +210,7 @@ __simd_callee__ inline void map_experts(
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kFixed,
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kFixed, bool kCompactIds,
           uint32_t kScoreStride = 0, uint32_t kNumKSplits = 1>
 __simd_vf__ inline void vf_gate(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
@@ -266,7 +266,10 @@ __simd_vf__ inline void vf_gate(
         asc_duplicate_scalar(token, token_idx);
         map_experts<kNumCached>(map, counts, args, logical, high, errors, missing, token, physical_mask);
     }
-    store_indices(output, logical, high, index_mask);
+    if constexpr (kCompactIds)
+        asc_storealign(output, logical, physical_mask);  // compact int32 ids, low halves only
+    else
+        store_indices(output, logical, high, index_mask);
     asc_reduce_sum(errors, errors, mask);
     asc_mul_scalar(errors, errors, 2u, mask);
     asc_reduce_max(missing, missing, mask);
@@ -595,7 +598,7 @@ __simd_callee__ inline void scan_experts(
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput>
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kCompactIds>
 __simd_callee__ inline void store_gate_part(
     __ubuf__ int32_t* output, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts, __ubuf__ layout::GateArgs* args,
     vector_uint32_t logical, vector_float weights, vector_float denominator, vector_uint32_t columns,
@@ -620,8 +623,12 @@ __simd_callee__ inline void store_gate_part(
     asc_add(address, base, slots, mask);
     asc_add_scalar(address, address, kWeightsOffset, mask);
     asc_scatter(reinterpret_cast<__ubuf__ float*>(output), weights, address, physical_mask);
-    asc_mul_scalar(address, slots, 2u, mask);
-    asc_add(address, address, base, mask);
+    if constexpr (kCompactIds) {
+        asc_add(address, base, slots, mask);
+    } else {
+        asc_mul_scalar(address, slots, 2u, mask);
+        asc_add(address, address, base, mask);
+    }
     if constexpr (kHasUnmappedOutput) {
         vector_uint32_t logical_address;
         asc_add_scalar(logical_address, address, kLogicalOffset, mask);
@@ -639,13 +646,16 @@ __simd_callee__ inline void store_gate_part(
                                reinterpret_cast<vector_int32_t&>(high), errors, part_missing, token, physical_mask);
     }
     asc_scatter(reinterpret_cast<__ubuf__ uint32_t*>(output), logical, address, physical_mask);
-    asc_add_scalar(address, address, 1u, mask);
-    asc_scatter(reinterpret_cast<__ubuf__ uint32_t*>(output), high, address, physical_mask);
+    if constexpr (not kCompactIds) {
+        asc_add_scalar(address, address, 1u, mask);
+        asc_scatter(reinterpret_cast<__ubuf__ uint32_t*>(output), high, address, physical_mask);
+    }
     asc_max(missing, missing, part_missing, mask);
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kStride, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth, bool kIndirect = false, bool kFixed = false>
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth, bool kCompactIds,
+          bool kIndirect = false, bool kFixed = false>
 __simd_callee__ inline void gate_packed(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
     __ubuf__ float* ranking, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
@@ -812,7 +822,8 @@ __simd_callee__ inline void gate_packed(
     for (uint32_t offset = 0; offset < kNumPhysical; offset += kWidth) {
         const auto logical = offset == 0 ? result : result_hi;
         const auto selected_weights = offset == 0 ? weights : weights_hi;
-        store_gate_part<SHAPE_N, kNumTopk, kNumShared, kNumCached, kHasPhysicalMap, kHasUnmappedOutput>(
+        store_gate_part<SHAPE_N, kNumTopk, kNumShared, kNumCached, kHasPhysicalMap, kHasUnmappedOutput,
+                        kCompactIds>(
             output, map, counts, args, logical, selected_weights, denominator, columns, rows,
             errors, missing, token_idx, mask, offset);
     }
@@ -874,14 +885,14 @@ __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, u
                     num_grouped_rows, row_list);
             } else if (kind == 2) {
                 gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, kControlWidth, true, true>(
+                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, kControlWidth, false, true, true>(
                     reinterpret_cast<__ubuf__ float*>(0), nullptr, false, ub_selected, ub_ranking, ub_map,
                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, ub_status, token_idx,
                     num_grouped_rows, row_list, reinterpret_cast<__ubuf__ int32_t*>(ub_layout.fixed));
             } else {
                 const auto bias = kind == 1 ? ub_bias + ub_layout.stride : ub_bias;
                 gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width, true>(
+                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width, false, true>(
                     reinterpret_cast<__ubuf__ float*>(0), bias, kHasBias or kind == 1, ub_selected, ub_ranking, ub_map,
                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, ub_status, token_idx,
                     num_grouped_rows, row_list);
@@ -954,12 +965,13 @@ __simd_vf__ inline void vf_score(__ubuf__ float* values, uint32_t num_rows, __ub
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kStride, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth>
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth, bool kCompactIds>
 __simd_vf__ inline void vf_gate_packed(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
     __ubuf__ float* ranking, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
     __ubuf__ layout::GateArgs* args, __ubuf__ uint32_t* status, uint32_t token_idx, uint32_t num_rows) {
-    gate_packed<SHAPE_N, kNumTopk, kNumShared, kStride, kNumCached, kHasPhysicalMap, kHasUnmappedOutput, kWidth>(
+    gate_packed<SHAPE_N, kNumTopk, kNumShared, kStride, kNumCached, kHasPhysicalMap, kHasUnmappedOutput, kWidth,
+                kCompactIds>(
         scores, bias, has_bias, output, ranking, map, counts, args, status, token_idx, num_rows, nullptr);
 }
 

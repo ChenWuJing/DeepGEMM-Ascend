@@ -69,13 +69,21 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     }
 
     // Output tensors
+    // Simple routing (no mask / image bias / fixed routing / physical map /
+    // unmapped output / random routing) emits compact int32 ids: the kernel
+    // stores them contiguously instead of as int64 lanes, so the serving stack
+    // (expert dispatch, EPLB, rerouting) gets the dtype it indexes with and no
+    // downstream conversion kernel is needed.
+    const bool compact_ids = not (mask.has_value() or image_bias.has_value() or fix_routing_mask.has_value() or
+                                  to_physical_map.has_value() or unmapped_topk_idx.has_value() or force_random.has_value());
+    const auto ids_dtype = compact_ids ? torch::kInt32 : torch::kInt64;
     torch::Tensor topk_idx, topk_weights;
     if (out.has_value()) {
         std::tie(topk_idx, topk_weights) = *out;
-        check_tensor(topk_idx, torch::kLong, {m, num_physical_topk});
+        check_tensor(topk_idx, ids_dtype, {m, num_physical_topk});
         check_tensor(topk_weights, torch::kFloat, {m, num_physical_topk});
     } else {
-        topk_idx = torch::empty({m, num_physical_topk}, x.options().dtype(torch::kInt64));
+        topk_idx = torch::empty({m, num_physical_topk}, x.options().dtype(ids_dtype));
         topk_weights = torch::empty({m, num_physical_topk}, x.options().dtype(torch::kFloat32));
     }
     if (m == 0)

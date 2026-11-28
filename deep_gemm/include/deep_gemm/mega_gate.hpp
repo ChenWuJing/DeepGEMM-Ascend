@@ -28,7 +28,7 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline, bool kCompactIds>
 __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     asc_init();
 
@@ -329,7 +329,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                         const auto output = ub_selected + row_idx * ub_layout.output_stride / sizeof(int32_t);
                         if constexpr (ub_layout.num_packed_rows > 1) {
                             vf_gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                                           kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width>(
+                                           kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width,
+                                           kCompactIds>(
                                 scores.ptr() + row_idx * ub_layout.stride, ub_bias, kHasBias, output,
                                 ub_ranking, ub_map, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
                                 ub_status + row_idx, token_idx + row_idx,
@@ -347,7 +348,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                             const auto row_bias = image ? ub_bias + ub_layout.stride : ub_bias;
                             if (kHasFixedRouting and ub_flags[2 * ub_layout.flag_stride + row_idx])
                                 vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
-                                        kHasPhysicalMap, kHasUnmappedOutput, true>(
+                                        kHasPhysicalMap, kHasUnmappedOutput, true, kCompactIds>(
                                     scores.ptr() + row_idx * ub_layout.stride, nullptr, false, output, ub_ranking, ub_map,
                                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
                                     reinterpret_cast<__ubuf__ int64_t*>(
@@ -355,7 +356,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                                     ub_status + row_idx, token_idx + row_idx);
                             else
                                 vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
-                                        kHasPhysicalMap, kHasUnmappedOutput, false,
+                                        kHasPhysicalMap, kHasUnmappedOutput, false, kCompactIds,
                                         kFuseScore ? ub_layout.stride : 0, kNumKSplits>(
                                     scores.ptr() + row_idx * ub_layout.stride, row_bias, kHasBias or image, output, ub_ranking, ub_map,
                                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, nullptr,
@@ -363,11 +364,11 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                         }
                     }
                 }
-                if constexpr (kNumRows >= 4 and (kNumCachedDuplicates != 0 or not kHasPhysicalMap))
+                if constexpr (kNumRows >= 4 and not kCompactIds and (kNumCachedDuplicates != 0 or not kHasPhysicalMap))
                     vf_check_status(ub_status, num_rows);
                 notify<PIPE_V, PIPE_S>(kResultReady);
                 wait<PIPE_V, PIPE_S>(kResultReady);
-                if constexpr (kNumRows >= 4 and (kNumCachedDuplicates != 0 or not kHasPhysicalMap)) {
+                if constexpr (kNumRows >= 4 and not kCompactIds and (kNumCachedDuplicates != 0 or not kHasPhysicalMap)) {
                     if (ub_status[0] >= 2) trap();
                 } else for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
                     if (ub_status[row_idx] >= 2) trap();
@@ -406,10 +407,17 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 constexpr ub_ptr<int32_t> indices(kNumRows, ub_layout.output_stride / sizeof(int32_t), ub_layout.selected);
                 constexpr ub_ptr<float> weights(
                     kNumRows, ub_layout.output_stride / sizeof(float), ub_layout.selected + ub_layout.weights_offset);
-                copy_ub_to_gm(
-                    reinterpret_cast<__gm__ int32_t*>(args.topk_idx + uint64_t(token_idx) * (kNumTopk + kNumSharedExperts)),
-                    indices, num_rows, 2 * (kNumTopk + kNumSharedExperts),
-                    (kNumTopk + kNumSharedExperts) * sizeof(int64_t));
+                if constexpr (kCompactIds)
+                    copy_ub_to_gm(
+                        reinterpret_cast<__gm__ int32_t*>(args.topk_idx) +
+                            uint64_t(token_idx) * (kNumTopk + kNumSharedExperts),
+                        indices, num_rows, kNumTopk + kNumSharedExperts,
+                        (kNumTopk + kNumSharedExperts) * sizeof(int32_t));
+                else
+                    copy_ub_to_gm(
+                        reinterpret_cast<__gm__ int32_t*>(args.topk_idx + uint64_t(token_idx) * (kNumTopk + kNumSharedExperts)),
+                        indices, num_rows, 2 * (kNumTopk + kNumSharedExperts),
+                        (kNumTopk + kNumSharedExperts) * sizeof(int64_t));
                 copy_ub_to_gm(args.topk_weights + uint64_t(token_idx) * (kNumTopk + kNumSharedExperts), weights,
                               num_rows, kNumTopk + kNumSharedExperts, (kNumTopk + kNumSharedExperts) * sizeof(float));
                 if constexpr (kHasUnmappedOutput) {

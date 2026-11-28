@@ -79,7 +79,7 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}>);
+        {}, {}, {}, {}>);
 }}
 
 )",
@@ -90,7 +90,8 @@ static void __instantiate() {{
         config.l2_ctrl_a, config.l2_ctrl_b,
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline);
+        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline,
+        not (has_image_bias or has_mask or has_fixed_routing or has_physical_map or has_unmapped_output or has_random_routing));
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

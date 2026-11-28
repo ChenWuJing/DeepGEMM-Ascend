@@ -39,7 +39,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     check_tensor(x, torch::kBFloat16, {m, k});
     check_tensor(weight, torch::kBFloat16, {n, k});
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= n and num_topk <= 32 and ep_rank >= 0 and std::isfinite(routed_scaling_factor));
-    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus");
+    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "softmax");
     if (not use_shared_as_routed) {
         num_shared_experts = 0;
     } else {
@@ -89,8 +89,8 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     // Fix the lane width of each token's weight reduction, including partially filled batches.
     const uint32_t num_fixed_rows = runtime->get_deterministic_algorithms()
         ? layout::get_num_packed_rows(8, num_physical_topk, simple_routing) : 0;
-    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
-                                 runtime->get_num_sms(), simple_routing, num_fixed_rows);
+    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
+                                 runtime->get_num_sms(), simple_routing, num_fixed_rows, scoring_func);
     const auto cached = configs.get_or_create(key, [&] {
         return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows));
     });

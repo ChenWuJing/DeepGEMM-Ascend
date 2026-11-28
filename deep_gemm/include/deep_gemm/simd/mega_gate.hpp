@@ -41,35 +41,10 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             uint32_t count = SHAPE_N - expert_idx;
             asc_select(bad, bad, zeros, asc_update_mask_b32(count));
             asc_add(errors, errors, bad, mask);
-            // Same sqrt(log1p(q)/q) polynomial as tile-kernels' Ascend gate.
-            vector_float a, t, p, negative, positive;
-            vector_bool is_positive;
-            asc_gt_scalar(is_positive, value, 0.0f, mask);
-            asc_abs(a, value, mask);
-            asc_mul_scalar(a, a, -0.5f, mask);
-            asc_exp(a, a, mask);
-            asc_mul(t, a, a, mask);
-            asc_sub(t, one, t, mask);
-
-            // Horner evaluation.
-            constexpr float kCoefficients[]{
-                -0.0004226923920214176f, -8.536428504157811e-05f, 0.002192076062783599f,
-                0.000292900949716568f, 0.004986039828509092f, 0.011144610121846199f,
-                0.03287079185247421f, 0.11599518358707428f, 0.8325546383857727f};
-            asc_duplicate_scalar(p, 0.000471802573883906f);
-            #pragma clang loop unroll(full)
-            for (const float c : kCoefficients) {
-                vector_float coefficient;
-                asc_duplicate_scalar(coefficient, c);
-                asc_madd(p, t, coefficient, mask);
-            }
-
-            asc_mul(negative, a, p, mask);
-            asc_relu(positive, value, mask);
-            asc_mula(positive, negative, negative, mask);
-            asc_sqrt(positive, positive, mask);
-            asc_select(value, positive, negative, is_positive);
-            asc_add(value, value, invalid, mask);
+            // Qwen softmax scoring: elementwise exp (clamped to stay finite);
+            // the top-k renormalisation makes the global scale irrelevant.
+            asc_min_scalar(value, value, 80.0f, mask);
+            asc_exp(value, value, mask);
             uint32_t remaining = SHAPE_N - expert_idx;
             asc_storealign(values + row_idx * kStride + expert_idx, value, asc_update_mask_b32(remaining));
         }

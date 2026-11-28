@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
+#include <utils/debug/asc_assert.h>
 #include <deep_gemm/scheduler/mqa_logits.hpp>
 #include <deep_gemm/scheduler/paged_mqa_logits.hpp>
 

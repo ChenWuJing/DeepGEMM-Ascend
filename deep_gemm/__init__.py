@@ -138,6 +138,8 @@ from .mega import (
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
+    fp4_fp4_mega_moe,
+    fp4_fp4_l1_mega_moe,
 )
 
 # Epilogue classes
@@ -154,6 +156,9 @@ from .locality_domain import (
 )
 
 # TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+try:
+    from .tilelang_ops import tf32_hc_prenorm_gemm
+except ImportError:  # optional dependency
+    tf32_hc_prenorm_gemm = None
 
 _C.init(__version__, get_library_root_path())

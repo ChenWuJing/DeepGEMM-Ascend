@@ -6,6 +6,9 @@ original_dir=$(pwd)
 script_dir=$(realpath "$(dirname "$0")")
 cd "$script_dir"
 
+# Ensure system libraries (e.g. liburma) in /usr/lib64 are resolvable on aarch64
+export LD_LIBRARY_PATH=/usr/lib64:$LD_LIBRARY_PATH
+
 # Remove old build artifacts
 rm -rf build dist
 

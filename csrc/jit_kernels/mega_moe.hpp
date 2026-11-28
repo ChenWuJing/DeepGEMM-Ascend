@@ -19,6 +19,12 @@ struct MegaMoEArgs {
     uint32_t rank_idx;
     uint32_t num_tokens;
     float activation_clamp;
+    // Per-layer native-FP4 selection (Linear1 / Linear2).
+    bool l1_fp4 = false;
+    bool l2_fp4 = false;
+    bool situ = false;
+    float situ_beta = 1.0f;
+    float situ_linear_beta = 0.0f;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -28,12 +34,15 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
-        config.num_topk, config.hidden, config.intermediate_hidden);
+        config.num_topk, config.hidden, config.intermediate_hidden,
+        // Compile one variant per (Linear1, Linear2) activation format.
+        args.l1_fp4 ? "true" : "false", args.l2_fp4 ? "true" : "false", args.situ ? "true" : "false",
+        args.situ_linear_beta > 0.0f ? "true" : "false");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
@@ -47,6 +56,7 @@ static void __instantiate() {{
 
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y, args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+                args.situ_beta, args.situ_linear_beta,
                 mega_moe::layout::SymBuffer<>(args.sym_buffer_ptrs, args.rank_idx));
 }
 

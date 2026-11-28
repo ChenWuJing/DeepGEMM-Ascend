@@ -5,6 +5,9 @@ from itertools import product
 from pathlib import Path
 import sys
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
+
 import torch
 import torch.distributed as dist
 import torch.multiprocessing
@@ -52,26 +55,38 @@ class MegaMoECase:
 
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
-                 with_baseline=True, base=None):
+                 with_baseline=True, base=None, mma_type='fp8xfp4', keep_raw_weights=False,
+                 activation='swiglu', situ_beta=1.0, situ_linear_beta=0.0):
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
+        self.mma_type = mma_type
+        self.activation = activation
+        self.situ_beta = situ_beta
+        self.situ_linear_beta = situ_linear_beta
         self.buffer = deep_gemm.SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-            num_shared_experts=num_shared_experts, base=base)
+            num_shared_experts=num_shared_experts, mma_type=mma_type, activation=activation, base=base)
+        # A4W4 has no FP8/DeepEP reference path, so baseline is unavailable.
+        with_baseline = with_baseline and mma_type == 'fp8xfp4'
         # Match the BF16 clamp consumed by the fused kernel.
         self.activation_clamp = torch.tensor(activation_clamp, dtype=torch.bfloat16, device='cpu').item()
         self.l1_weights = make_npu_fp4((num_experts_per_rank, 2 * intermediate_hidden, hidden), 20000 + rank_idx)
         self.l2_weights = make_npu_fp4((num_experts_per_rank, hidden, intermediate_hidden), 21000 + rank_idx)
         self.transformed_l1_weights, self.transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-            self.l1_weights, self.l2_weights)
+            self.l1_weights, self.l2_weights, activation=activation, mma_type=mma_type)
         self.shared_l1_weights = self.shared_l2_weights = None
         self.transformed_shared_l1_weights = self.transformed_shared_l2_weights = None
         if num_shared_experts:
             shared_intermediate_hidden = num_shared_experts * intermediate_hidden
-            self.shared_l1_weights = make_npu_fp8((2 * shared_intermediate_hidden, hidden), 24000)
-            self.shared_l2_weights = make_npu_fp8((hidden, shared_intermediate_hidden), 25000)
+            # Shared experts follow the per-layer mode: L1 may be FP4, L2 stays FP8 for mixed.
+            shared_l1_fp4 = mma_type in ('fp4xfp4', 'fp4xfp4_l1')
+            shared_l2_fp4 = mma_type == 'fp4xfp4'
+            make_l1 = make_npu_fp4 if shared_l1_fp4 else make_npu_fp8
+            make_l2 = make_npu_fp4 if shared_l2_fp4 else make_npu_fp8
+            self.shared_l1_weights = make_l1((2 * shared_intermediate_hidden, hidden), 24000)
+            self.shared_l2_weights = make_l2((hidden, shared_intermediate_hidden), 25000)
             self.transformed_shared_l1_weights, self.transformed_shared_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-                self.shared_l1_weights, self.shared_l2_weights)
+                self.shared_l1_weights, self.shared_l2_weights, activation=activation, mma_type=mma_type)
 
         self.ep_buffer = None
         if with_baseline:
@@ -100,13 +115,16 @@ class MegaMoECase:
                 allow_multiple_reduction=True, explicitly_destroy=True)
         else:
             # Fused-only profiling needs only the transformed weight storage.
-            self.l1_weights = self.l2_weights = None
-            self.shared_l1_weights = self.shared_l2_weights = None
+            if not keep_raw_weights:
+                self.l1_weights = self.l2_weights = None
+                self.shared_l1_weights = self.shared_l2_weights = None
 
     def create_inputs(self, num_tokens, seed_offset=0, invalid_routes=False):
         buffer = self.buffer
         rank_idx = buffer.group.rank()
-        self.x = make_npu_fp8((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
+        # Linear1 consumes packed FP4 activations for the A4W4 modes, FP8 otherwise.
+        make_x = make_npu_fp4 if self.mma_type in ('fp4xfp4', 'fp4xfp4_l1') else make_npu_fp8
+        self.x = make_x((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
         self.topk_idx, self.topk_weights = make_topk(
             num_tokens, buffer.num_topk, buffer.num_experts, 23000 + seed_offset + rank_idx)
         if invalid_routes:
@@ -120,11 +138,17 @@ class MegaMoECase:
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=torch.bfloat16, device='npu')
 
     def run_fused(self, cumulative_local_expert_recv_stats=None):
-        deep_gemm.fp8_fp4_mega_moe(
+        mega_moe = {
+            'fp4xfp4': deep_gemm.fp4_fp4_mega_moe,
+            'fp4xfp4_l1': deep_gemm.fp4_fp4_l1_mega_moe,
+        }.get(self.mma_type, deep_gemm.fp8_fp4_mega_moe)
+        mega_moe(
             self.y, self.transformed_l1_weights, self.transformed_l2_weights, self.buffer,
             shared_l1_weights=self.transformed_shared_l1_weights,
             shared_l2_weights=self.transformed_shared_l2_weights,
-            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp)
+            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+            activation_clamp=self.activation_clamp, activation=self.activation,
+            situ_beta=self.situ_beta, situ_linear_beta=self.situ_linear_beta)
         return self.y
 
     def run_baseline(self):
@@ -250,12 +274,12 @@ def test(local_rank, args):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         return deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, max(tokens, 1) if capacity is None else capacity, topk,
-            hidden, intermediate, 'fp8xfp4', 'swiglu', shared)[0]
+            hidden, intermediate, args.mma_type, args.activation, shared)[0]
 
     # Register once at the largest required capacity; each case gets its own layout views
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_size)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
-                                topk, hidden, intermediate, num_shared_experts=shared)
+                                topk, hidden, intermediate, num_shared_experts=shared, mma_type=args.mma_type)
     case_width = len(str(len(args.configs)))
     for case_idx, ((hidden, intermediate_hidden), num_experts, num_topk, num_tokens, shared, capacity, clamp) in enumerate(args.configs, 1):
         capacity = max(num_tokens, 1) if capacity is None else capacity
@@ -264,7 +288,10 @@ def test(local_rank, args):
         if local_rank == 0:
             print(f'{config} | ', end='', flush=True)
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, capacity, shared,
-                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1, base=base)
+                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
+                           activation=args.activation,
+                           situ_beta=args.situ_beta, situ_linear_beta=args.situ_linear_beta,
+                           base=base, mma_type=args.mma_type)
         try:
             case.create_inputs(num_tokens)
             if not args.skip_correctness:
@@ -297,7 +324,12 @@ if __name__ == '__main__':
     parser.add_argument('--num-shared-experts', type=int, nargs='+', default=[1])
     parser.add_argument('--num-max-tokens-per-rank', type=int, nargs='+', default=[None],
                         help='default: actual token count, at least 1')
+    parser.add_argument('--activation', type=str, default='swiglu', choices=['swiglu', 'situ'])
+    parser.add_argument('--situ-beta', type=float, default=1.0)
+    parser.add_argument('--situ-linear-beta', type=float, default=0.0)
     parser.add_argument('--activation-clamp', type=float, nargs='+', default=[7.0])
+    parser.add_argument('--mma-type', type=str, default='fp8xfp4', choices=['fp8xfp4', 'fp4xfp4', 'fp4xfp4_l1'],
+                        help='fp8xfp4: FP8xFP4; fp4xfp4: both GEMMs FP4xFP4; fp4xfp4_l1: Linear1 FP4xFP4, Linear2 FP8xFP4')
 
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
@@ -306,7 +338,9 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or args.skip_baseline or args.num_processes == 1
+    # A4W4 currently has no baseline reference, so correctness comparison is unavailable.
+    args.skip_correctness |= args.num_correctness_tests == 0 or args.skip_baseline or args.num_processes == 1 \
+        or args.mma_type in ('fp4xfp4', 'fp4xfp4_l1') or args.activation != 'swiglu'
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \

@@ -13,6 +13,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/torch.h>
+#include <torch_npu/csrc/aten/common/from_blob.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -33,8 +34,11 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     DJ_HOST_ASSERT(num_shared_experts <= 2);
     DJ_HOST_ASSERT(hidden > 0 and hidden % layout::BLOCK_N == 0);
+    // Linear1 packs gate/up pairs per BLOCK_N/2 columns, so the intermediate size must
+    // stay aligned to a gate/up pair. Shapes that are a multiple of BLOCK_N/2 but not of
+    // BLOCK_N rely on the M=256 MMA tiling (see mega_moe.hpp), which handles 128-wide tails.
     DJ_HOST_ASSERT(intermediate_hidden >= 512 and
-                   intermediate_hidden % layout::BLOCK_N == 0);
+                   intermediate_hidden % (layout::BLOCK_N / 2) == 0);
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
@@ -52,11 +56,11 @@ struct SymmBuffer {
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device](void*) {
+        buffer = at_npu::native::from_blob(allocation->buffer, {num_bytes}, [allocation, device](void*) {
             // Wait for device work before the last owner returns the lease to the pool
             const c10::DeviceGuard guard(device);
             DJ_ACL_CHECK(aclrtSynchronizeDevice());
-        }, torch::TensorOptions().dtype(torch::kInt8).device(device));
+        }, torch::TensorOptions().dtype(torch::kInt8).device(device), device);
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
     }
 };
@@ -66,24 +70,33 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
     DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
     const auto num_bytes = c10::multiply_integers(shape) * c10::elementSize(dtype);
     DJ_HOST_ASSERT(offset <= buffer.nbytes() and num_bytes <= buffer.nbytes() - offset);
-    return torch::from_blob(static_cast<uint8_t*>(buffer.data_ptr()) + offset, shape, buffer.options().dtype(dtype));
+    return at_npu::native::from_blob(static_cast<uint8_t*>(buffer.data_ptr()) + offset, shape, buffer.options().dtype(dtype));
 }
 
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0) {
-    DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
+    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4" or mma_type == "fp4xfp4_l1") and
+                   (activation == "swiglu" or activation == "situ"));
+    // Per-layer activation packing: Linear1 drives dispatch, Linear2 the SwiGLU output.
+    const bool l1_fp4 = mma_type == "fp4xfp4" or mma_type == "fp4xfp4_l1";
+    const bool l2_fp4 = mma_type == "fp4xfp4";
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts);
-    auto slice_input_buffers = [workspace](const torch::Tensor& buffer) {
+    auto slice_input_buffers = [workspace, l1_fp4, l2_fp4](const torch::Tensor& buffer) {
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.get_num_bytes());
         const auto& config = workspace.config;
         const int64_t num_tokens = config.num_max_tokens_per_rank;
         const int64_t hidden = config.hidden, intermediate_hidden = config.intermediate_hidden;
         const int64_t num_ring_tokens = workspace.num_ring_rows;
         const int64_t shared_intermediate_hidden = config.shared_intermediate_hidden;
-        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, hidden}, torch::kFloat8_e4m3fn);
+        // Packed FP4 keeps the FP8-sized workspace but views half-width activation rows.
+        const int64_t l1_act_cols = l1_fp4 ? hidden / 2 : hidden;
+        const auto l1_act_dtype = l1_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn;
+        const int64_t l2_act_cols = l2_fp4 ? intermediate_hidden / 2 : intermediate_hidden;
+        const auto l2_act_dtype = l2_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn;
+        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, l1_act_cols}, l1_act_dtype);
         auto x_sf = slice_buffer(buffer, workspace.input.acts.sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
         auto topk_idx = slice_buffer(buffer, workspace.input.topk_idx.offset, {num_tokens, config.num_topk}, torch::kInt64);
         auto topk_weights = slice_buffer(buffer, workspace.input.topk_weights.offset, {num_tokens, config.num_topk}, torch::kFloat32);
@@ -91,13 +104,14 @@ static auto get_symm_buffer_size_for_mega_moe(
         auto shared_l1_acts = x;
         auto shared_l1_acts_sf = config.num_shared_experts > 0 ? x_sf : torch::Tensor();
         auto shared_l2_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.data.offset,
-            {num_tokens, shared_intermediate_hidden}, torch::kFloat8_e4m3fn) : torch::Tensor();
+            {num_tokens, l2_fp4 ? shared_intermediate_hidden / 2 : shared_intermediate_hidden}, l2_act_dtype) : torch::Tensor();
         // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
         auto shared_l2_acts_sf = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.sf.offset,
             {workspace.num_padded_shared_rows * (shared_intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16) : torch::Tensor();
-        auto l1_acts = slice_buffer(buffer, workspace.routed.l1_acts.data.offset, {num_ring_tokens, hidden}, torch::kFloat8_e4m3fn);
+        auto l1_acts = slice_buffer(buffer, workspace.routed.l1_acts.data.offset, {num_ring_tokens, l1_act_cols}, l1_act_dtype);
         auto l1_acts_sf = slice_buffer(buffer, workspace.routed.l1_acts.sf.offset, {num_ring_tokens, config.num_input_sf_pairs}, torch::kInt16);
-        auto l2_acts = slice_buffer(buffer, workspace.routed.l2_acts.data.offset, {num_ring_tokens, intermediate_hidden}, torch::kFloat8_e4m3fn);
+        auto l2_acts = slice_buffer(buffer, workspace.routed.l2_acts.data.offset,
+            {num_ring_tokens, l2_act_cols}, l2_act_dtype);
         auto l2_acts_sf = slice_buffer(buffer, workspace.routed.l2_acts.sf.offset,
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.metadata.expert_recv_count.offset,
@@ -110,22 +124,25 @@ static auto get_symm_buffer_size_for_mega_moe(
 }
 
 static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
-                                           uint32_t num_k, uint32_t num_experts_per_rank = 0) {
+                                           uint32_t num_k, uint32_t num_experts_per_rank = 0,
+                                           bool shared_fp4 = false) {
     const auto& [weights, weights_sf] = weights_tuple;
     const bool is_shared = num_experts_per_rank == 0;
-    DJ_HOST_ASSERT(weights.scalar_type() == (is_shared ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
+    // A4W4: shared weights are also packed FP4; otherwise shared stays unpacked FP8.
+    const bool packed_fp4 = not is_shared or shared_fp4;
+    DJ_HOST_ASSERT(weights.scalar_type() == (packed_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn) and weights.is_contiguous());
     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
     DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
                    weights_sf.device().type() == c10::DeviceType::PrivateUse1);
-    // Shared weights omit the expert dimension and store unpacked FP8 data.
-    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_shared ? 1 : 2)};
+    // Shared weights omit the expert dimension and store unpacked FP8 data unless A4W4 is selected.
+    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (packed_fp4 ? 2 : 1)};
     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
     DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
     DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
     return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
 }
 
-static void fp8_fp4_mega_moe(
+static void run_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
@@ -140,12 +157,15 @@ static void fp8_fp4_mega_moe(
     const std::tuple<int, int, int>& recipe,
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
-    const bool& fast_math
+    const bool& fast_math,
+    bool l1_fp4, bool l2_fp4,
+    float situ_beta, float situ_linear_beta
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
+    DJ_HOST_ASSERT((activation == "swiglu" or activation == "situ") and fast_math);
+    DJ_HOST_ASSERT(situ_beta > 0.0f);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
@@ -181,10 +201,13 @@ static void fp8_fp4_mega_moe(
     const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank);
     layout::LinearWeights shared_l1{}, shared_l2{};
     if (num_shared_experts > 0) {
+        // Shared experts follow the same per-layer mode as their routed GEMM.
         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
-                                  workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden);
+                                  workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden,
+                                  0, l1_fp4);
         shared_l2 = check_weights(shared_l2_weights_tuple_opt.value(),
-                                  hidden / layout::BLOCK_N, workspace.config.shared_intermediate_hidden);
+                                  hidden / layout::BLOCK_N, workspace.config.shared_intermediate_hidden,
+                                  0, l2_fp4);
     }
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
@@ -200,7 +223,86 @@ static void fp8_fp4_mega_moe(
         .rank_idx = static_cast<uint32_t>(rank_idx),
         .num_tokens = num_tokens,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        // Per-layer FP4 selects packed activation addressing and native FP4 MMA.
+        .l1_fp4 = l1_fp4,
+        .l2_fp4 = l2_fp4,
+        .situ = activation == "situ",
+        .situ_beta = situ_beta,
+        .situ_linear_beta = situ_linear_beta,
     });
+}
+
+static void fp8_fp4_mega_moe(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights_tuple_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights_tuple_opt,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden, const int& num_shared_experts,
+    const std::tuple<int, int, int>& recipe,
+    const std::string& activation,
+    const std::optional<float>& activation_clamp_opt,
+    const bool& fast_math,
+    const float& situ_beta, const float& situ_linear_beta
+) {
+    run_mega_moe(y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_tuple_opt, shared_l2_weights_tuple_opt,
+                 cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
+                 num_experts, num_topk, hidden, intermediate_hidden, num_shared_experts, recipe, activation,
+                 activation_clamp_opt, fast_math, false, false, situ_beta, situ_linear_beta);
+}
+
+static void fp4_fp4_mega_moe(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights_tuple_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights_tuple_opt,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden, const int& num_shared_experts,
+    const std::tuple<int, int, int>& recipe,
+    const std::string& activation,
+    const std::optional<float>& activation_clamp_opt,
+    const bool& fast_math,
+    const float& situ_beta, const float& situ_linear_beta
+) {
+    run_mega_moe(y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_tuple_opt, shared_l2_weights_tuple_opt,
+                 cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
+                 num_experts, num_topk, hidden, intermediate_hidden, num_shared_experts, recipe, activation,
+                 activation_clamp_opt, fast_math, true, true, situ_beta, situ_linear_beta);
+}
+
+static void fp4_fp4_l1_mega_moe(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights_tuple_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights_tuple_opt,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden, const int& num_shared_experts,
+    const std::tuple<int, int, int>& recipe,
+    const std::string& activation,
+    const std::optional<float>& activation_clamp_opt,
+    const bool& fast_math,
+    const float& situ_beta, const float& situ_linear_beta
+) {
+    // Mixed: Linear1 uses native FP4xFP4, Linear2 keeps FP8xFP4.
+    run_mega_moe(y, l1_weights_tuple, l2_weights_tuple, shared_l1_weights_tuple_opt, shared_l2_weights_tuple_opt,
+                 cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
+                 num_experts, num_topk, hidden, intermediate_hidden, num_shared_experts, recipe, activation,
+                 activation_clamp_opt, fast_math, true, false, situ_beta, situ_linear_beta);
 }
 
 static void register_apis(py::module_& m) {
@@ -221,7 +323,28 @@ static void register_apis(py::module_& m) {
           py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
-          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"));
+          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+          py::arg("situ_beta") = 1.0f, py::arg("situ_linear_beta") = 0.0f);
+    // Mixed entry: Linear1 is FP4xFP4, Linear2 stays FP8xFP4.
+    m.def("fp4_fp4_l1_mega_moe", &fp4_fp4_l1_mega_moe,
+          py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
+          py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
+          py::arg("cumulative_local_expert_recv_stats"), py::arg("sym_buffer"),
+          py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
+          py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
+          py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
+          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+          py::arg("situ_beta") = 1.0f, py::arg("situ_linear_beta") = 0.0f);
+    // A4W4 entry: identical ABI, but x is packed FP4 and linear GEMMs use FP4xFP4 MMA.
+    m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe,
+          py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
+          py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
+          py::arg("cumulative_local_expert_recv_stats"), py::arg("sym_buffer"),
+          py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
+          py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
+          py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
+          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+          py::arg("situ_beta") = 1.0f, py::arg("situ_linear_beta") = 0.0f);
 }
 
 } // namespace deep_gemm::mega_moe

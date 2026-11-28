@@ -3,6 +3,7 @@
 #include <kernel_operator.h>
 
 #include <deep_gemm/ascend.hpp>
+#include <utils/debug/asc_assert.h>
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
 #include <deep_gemm/scheduler/sparse_mqa_logits.hpp>
 #include <deep_gemm/simd/sparse_mqa_logits.hpp>

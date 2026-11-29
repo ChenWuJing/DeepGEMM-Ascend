@@ -58,11 +58,15 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
     constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kLocalDomains = num_locality_domains(
+        kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
+        kConfig.get_num_shared_linear1_n_blocks());
+    constexpr uint32_t kCoresPerDomain = kNumAICores / kLocalDomains;
     constexpr uint32_t num_local_n_blocks[]{
-        kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
+        kConfig.get_num_linear1_n_blocks() / kLocalDomains,
+        kConfig.get_num_linear2_n_blocks() / kLocalDomains,
+        kConfig.get_num_shared_linear1_n_blocks() / kLocalDomains,
+        kConfig.get_num_linear2_n_blocks() / kLocalDomains};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
     const uint32_t num_tasks[]{
         num_routed_m_blocks * num_local_n_blocks[0],
@@ -71,8 +75,8 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         num_shared_m_blocks * num_local_n_blocks[3]};
     const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
-    const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
-    const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
+    const uint32_t domain_idx = core_idx / kCoresPerDomain;
+    const uint32_t local_core_idx = core_idx % kCoresPerDomain;
 
     while (true) {
         BlockPhase phase;
@@ -88,9 +92,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             // Prepare the next Linear2 wave with Linear1 lookahead
             bool is_linear1 = l2_base >= num_l2_tasks;
             if (not is_linear1 and l1_base < num_l1_tasks) {
-                const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
+                const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kCoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kCoresPerDomain);
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
@@ -99,14 +103,14 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
         const uint32_t local_task_idx = state.task_base[phase_idx] +
-            (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
-        state.task_base[phase_idx] += kNumAICoresPerDomain;
+            (local_core_idx + kCoresPerDomain - phase_offsets[phase_idx] % kCoresPerDomain) % kCoresPerDomain;
+        state.task_base[phase_idx] += kCoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;
             const uint32_t local_n = num_local_n_blocks[phase_idx];
             const uint32_t pool_block_idx = local_task_idx / local_n;
             const uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
-            return pool_block_idx * (local_n * kNumLocalityDomains) + n_block_idx;
+            return pool_block_idx * (local_n * kLocalDomains) + n_block_idx;
         }
     }
 }

@@ -88,7 +88,11 @@ inline void init_jit(const std::string& version, const std::string& library_root
         auto jit_runtime = std::make_shared<AscendJIT>(config);
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
             "--cce-disable-vf-stack-reserved-ubuf");
-        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++17");
+        // mega_moe uses C++20 lambdas/templates; CCE mode ignores `requires`, which breaks
+        // libstdc++ 12 <stl_pair.h>, so use C++20 with concepts disabled explicitly.
+        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++20");
+        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-D__cpp_concepts=0");
+        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-U__cpp_concepts");
         if (deep_jit::get_env<bool>("DG_JIT_WITH_LINEINFO"))
             jit_runtime->default_compiler_options.debug_info = true;
         return jit_runtime;

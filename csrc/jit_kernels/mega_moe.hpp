@@ -20,6 +20,9 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    // Per-layer native-FP4 activation selection (Linear1 / Linear2).
+    bool l1_fp4 = false;
+    bool l2_fp4 = false;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -43,7 +46,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -51,7 +54,9 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr);
+        args.rms_weight != nullptr,
+        // One kernel variant per (Linear1, Linear2) activation format.
+        args.l1_fp4 ? "true" : "false", args.l2_fp4 ? "true" : "false");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

@@ -145,7 +145,8 @@ def situ(gate: torch.Tensor, up: torch.Tensor, clamp: float, route_weight=None,
     return value
 
 
-def run_golden(case: MegaMoECase) -> torch.Tensor:
+def run_golden(case, mma_type: str = 'fp8xfp4', activation: str = 'swiglu',
+               situ_beta: float = 1.0, situ_linear_beta: float = 0.0):
     buffer = case.buffer
     group = buffer.group
     rank, num_ranks = group.rank(), group.size()
@@ -153,11 +154,11 @@ def run_golden(case: MegaMoECase) -> torch.Tensor:
     hidden, intermediate = buffer.hidden, buffer.intermediate_hidden
     num_experts, num_topk = buffer.num_experts, buffer.num_topk
     experts_per_rank = num_experts // num_ranks
-    l1_fp4 = case.mma_type in ('fp4xfp4', 'fp4xfp4_l1')
-    l2_fp4 = case.mma_type == 'fp4xfp4'
-    if case.activation == 'situ':
+    l1_fp4 = mma_type in ('fp4xfp4', 'fp4xfp4_l1')
+    l2_fp4 = mma_type == 'fp4xfp4'
+    if activation == 'situ':
         def act(gate, up, clamp, route_weight=None):
-            return situ(gate, up, clamp, route_weight, case.situ_beta, case.situ_linear_beta)
+            return situ(gate, up, clamp, route_weight, situ_beta, situ_linear_beta)
     else:
         act = swiglu
     device = case.y.device

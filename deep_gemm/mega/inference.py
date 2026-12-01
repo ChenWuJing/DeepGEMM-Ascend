@@ -159,6 +159,75 @@ def transform_weights_for_mega_moe(
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
 
+# e2m1 (FP4) representable magnitudes, plus the ue8m0 scale basis used by the kernel.
+_FP4_MAX = 6.0
+_E2M1_LADDER = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def quantize_activation_for_mma(y: torch.Tensor, mma_type: str = 'fp8xfp4',
+                                block: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``(T, H)`` activation for the mega_moe input buffer.
+
+    ``mma_type='fp8xfp4'`` -> per-32-element MXFP8 (e4m3 + ue8m0 scale).
+    ``mma_type='fp4xfp4'`` -> the same layout, but the values are snapped to the FP4
+    (e2m1) grid first and then widened to e4m3. That is bit-equivalent to storing
+    packed FP4 and expanding it to FP8 in UB, because e2m1 is a subset of e4m3, so the
+    routed GEMM sees exactly the FP4-quantized activations (A4W4) while shared experts
+    keep FP8 weights and the same FP8 representation (W8A8 weights).
+
+    Returns ``(x_e4m3, sf)`` where ``sf`` is the packed-ue8m0 int16 view the kernel reads.
+    """
+    assert y.dim() == 2 and y.size(-1) % block == 0, 'activation must be (T, H) with H % 32 == 0'
+    tokens, hidden = y.shape
+    blocks = y.float().view(tokens, hidden // block, block)
+    amax = blocks.abs().amax(dim=-1).clamp_min(torch.finfo(torch.float32).tiny)
+    if mma_type == 'fp4xfp4':
+        exponent = torch.ceil(torch.log2(amax / _FP4_MAX))
+    elif mma_type == 'fp8xfp4':
+        exponent = torch.ceil(torch.log2(amax / 448.0))
+    else:
+        raise ValueError(f'unsupported mma_type {mma_type!r}')
+    scale = torch.pow(torch.tensor(2.0, device=blocks.device, dtype=torch.float32), exponent)
+    scaled = blocks / scale.unsqueeze(-1)
+    if mma_type == 'fp4xfp4':
+        # Snap to the nearest e2m1 magnitude, keeping the sign.
+        ladder = torch.tensor(_E2M1_LADDER, device=blocks.device, dtype=torch.float32)
+        magnitude = scaled.abs().unsqueeze(-1)
+        snapped = magnitude.sub(ladder).abs().argmin(dim=-1)
+        scaled = ladder[snapped] * scaled.sign()
+        scaled = scaled.clamp(-_FP4_MAX, _FP4_MAX)
+    else:
+        scaled = scaled.clamp(-448.0, 448.0)
+    x = scaled.reshape(tokens, hidden).to(torch.float8_e4m3fn)
+    ue8m0 = (exponent + 127.0).to(torch.uint8)
+    return x, ue8m0
+
+
+def pack_activation_fp4(values: torch.Tensor, exponent: torch.Tensor,
+                        exp_bias: int = 6) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack FP4-grid activations for the B1 buffer layout (two e2m1 values per byte).
+
+    The kernel expands packed FP4 with ``vf_cast_fp4_to_fp8_scaled``, which emits values
+    multiplied by 64 ("1/64 scale"), so the accompanying ue8m0 exponent must be reduced by
+    6 to keep the dequantised value unchanged (mirror of ``_scale_fp4_weight_sf`` on the
+    weight side, which adds 6).
+
+    ``values`` are the e4m3 activations already snapped to the e2m1 ladder; the nibble is
+    recovered from the ladder position, so no extra re-quantisation error is introduced.
+    """
+    ladder = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
+                          device=values.device, dtype=torch.float32)
+    v = values.float()
+    magnitude = v.abs()
+    index = magnitude.unsqueeze(-1).sub(ladder).abs().argmin(dim=-1)      # 0..7 = e2m1 code
+    sign = (v < 0).to(torch.uint8) << 3
+    code = (index.to(torch.uint8) | sign) & 0x0F                         # [s e1 e0 m] per value
+    low, high = code[..., 0::2], code[..., 1::2]
+    packed = ((high << 4) | low).to(torch.int8)                           # (T, H/2)
+    exponent_biased = (exponent.to(torch.int32) - exp_bias).clamp(0, 254).to(torch.uint8)
+    return packed, exponent_biased
+
+
 def fp8_fp4_mega_moe(y: torch.Tensor,
                      l1_weights: tuple[torch.Tensor, torch.Tensor],
                      l2_weights: tuple[torch.Tensor, torch.Tensor],

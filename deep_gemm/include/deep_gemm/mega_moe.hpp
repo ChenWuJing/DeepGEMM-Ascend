@@ -769,7 +769,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             prev_linear1 = is_linear1;
         }
         // Shared tasks keep one shape so their L1B stages retain the same physical stride
-        const bool fp4_layer = is_linear1 ? kL1Fp4 : kL2Fp4;
+        // Shared experts stay A8W8 even when the routed experts run native FP4: their weights
+        // are supplied as FP8 pairs, so the shared task must use the FP8 operand type.
+        const bool fp4_layer = is_shared ? false : (is_linear1 ? kL1Fp4 : kL2Fp4);
         const uint32_t compute_m = is_shared ? num_tokens : valid_m;
         // Mirror the weight-loader tiling choice: the M=128 tiling requires a K tail that is
         // still a multiple of its MAD_K=256, otherwise use the M=256 tiling.

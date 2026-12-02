@@ -79,7 +79,9 @@ class MegaMoECase:
         if num_shared_experts:
             shared_intermediate_hidden = num_shared_experts * intermediate_hidden
             # Shared experts follow the per-layer mode: L1 may be FP4, L2 stays FP8 for mixed.
-            shared_l1_fp4 = mma_type in ('fp4xfp4', 'fp4xfp4_l1')
+            # Shared experts are kept A8W8 even for the native-FP4 routed path (kernel forces
+            # the FP8 operand type for shared tasks), so their weights stay FP8 pairs.
+            shared_l1_fp4 = False
             shared_l2_fp4 = mma_type == 'fp4xfp4'
             make_l1 = make_npu_fp4 if shared_l1_fp4 else make_npu_fp8
             make_l2 = make_npu_fp4 if shared_l2_fp4 else make_npu_fp8

@@ -133,9 +133,15 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu',
+    native_fp4: bool = False
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
+    """Transform routed FP4 or shared FP8 (weight, scale) pairs.
+
+    ``native_fp4=True`` targets the native FP4 MMA path: the data layout is unchanged (the
+    routed weights are already stored as packed FP4 NZ bytes), but the ue8m0 weight exponents
+    must **not** carry the +6 bias that only exists to compensate the FP4->FP8 expansion.
+    """
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
@@ -153,7 +159,8 @@ def transform_weights_for_mega_moe(
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
     l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
+    if l1_w.dtype == torch.int8 and not native_fp4:
+        # Only the FP4->FP8 expansion path needs the +6 bias; native FP4 MMA consumes raw values.
         l1_sf = _scale_fp4_weight_sf(l1_sf)
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
@@ -226,6 +233,38 @@ def pack_activation_fp4(values: torch.Tensor, exponent: torch.Tensor,
     packed = ((high << 4) | low).to(torch.int8)                           # (T, H/2)
     exponent_biased = (exponent.to(torch.int32) - exp_bias).clamp(0, 254).to(torch.uint8)
     return packed, exponent_biased
+
+
+def fp4_fp4_native_mega_moe(y: torch.Tensor,
+                            l1_weights: tuple[torch.Tensor, torch.Tensor],
+                            l2_weights: tuple[torch.Tensor, torch.Tensor],
+                            sym_buffer: 'SymmBuffer',
+                            **kwargs) -> None:
+    """Run the A4W4 path with *native* FP4 MMA operands.
+
+    The caller must have built the buffer and routed weights for native FP4, i.e.
+    ``SymmBuffer(..., mma_type='fp4xfp4')`` and
+    ``transform_weights_for_mega_moe(l1, l2, native_fp4=True)`` (raw FP4 NZ bytes, SF without
+    the +6 expansion bias). The kernel switches on ``l1_fp4``/``l2_fp4`` for this call.
+    """
+    import torch  # local import keeps the module importable without NPU
+    assert sym_buffer.mma_type == 'fp4xfp4', 'native FP4 requires a fp4xfp4 SymmBuffer'
+    _C.fp8_fp4_mega_moe(
+        y,
+        l1_weights, l2_weights,
+        kwargs.get('shared_l1_weights'), kwargs.get('shared_l2_weights'),
+        kwargs.get('cumulative_local_expert_recv_stats'),
+        sym_buffer.handle,
+        sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        sym_buffer.num_experts, sym_buffer.num_topk,
+        sym_buffer.hidden, sym_buffer.intermediate_hidden, sym_buffer.num_shared_experts,
+        kwargs.get('recipe', (1, 1, 32)),
+        kwargs.get('activation', 'swiglu'), kwargs.get('activation_clamp'),
+        kwargs.get('fast_math', True),
+        kwargs.get('rms_weight'), kwargs.get('rms_eps'), kwargs.get('low_latency'),
+        True, True,
+    )
 
 
 def fp8_fp4_mega_moe(y: torch.Tensor,

@@ -29,7 +29,8 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None):
-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
+        assert mma_type in ('fp8xfp4', 'fp4xfp4'), \
+            'Ascend MegaMoE supports fp8xfp4 (FP4 weights expanded to FP8) and fp4xfp4 (native FP4 MMA)'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
         self.num_experts = num_experts
@@ -85,10 +86,11 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
-    # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
+def _transform_weight_nz(t: torch.Tensor, packed_cols: int | None = None) -> torch.Tensor:
+    # The FP4->FP8 expansion path consumes 16 packed bytes per K32 group; the native FP4
+    # MMA path keeps the L1 C0 granularity, i.e. 32 packed bytes per group.
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = packed_cols or (16 if t.dtype == torch.int8 else 32)
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -158,7 +160,8 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
+    packed_cols = 32 if (native_fp4 and l1_w.dtype == torch.int8) else None
+    l1_w, l2_w = _transform_weight_nz(l1_w, packed_cols), _transform_weight_nz(l2_w, packed_cols)
     if l1_w.dtype == torch.int8 and not native_fp4:
         # Only the FP4->FP8 expansion path needs the +6 bias; native FP4 MMA consumes raw values.
         l1_sf = _scale_fp4_weight_sf(l1_sf)

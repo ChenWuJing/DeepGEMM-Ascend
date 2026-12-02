@@ -583,7 +583,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             (is_shared ? kWorkspace.input.acts : kWorkspace.routed.l1_acts) :
             (is_shared ? kWorkspace.shared_l2_acts : kWorkspace.routed.l2_acts);
         const uint64_t input_m_idx = static_cast<uint64_t>(input_block_idx) * BLOCK_M;
-        const auto input = input_layout.data.get_ptr(buffer, input_m_idx * num_k);
+        // Packed FP4 rows are half as wide as the logical K extent (shared stays FP8).
+        const uint32_t a_row_bytes = (kL1Fp4 and not is_shared) ? num_k / 2 : num_k;
+        const auto input = input_layout.data.get_ptr(buffer, input_m_idx * a_row_bytes);
         const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
 
         const auto compute = [&]<typename act_t, uint32_t MAD_M>() __aicore__ {
@@ -630,7 +632,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 if (not is_shared)
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                 copy_gm_to_l1(l1_ptr<act_t, Major::K>(BLOCK_M, BLOCK_K, static_cast<uintptr_t>(l1_stage_idx * kL1AStageBytes)),
-                              gm_ptr<act_t, Major::K>(num_k,
+                              gm_ptr<act_t, Major::K>(kActFp4 ? num_k / 2 : num_k,
                                   reinterpret_cast<uintptr_t>(input + k_idx / kABytesPerSlot)),
                               valid_m, valid_k, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);

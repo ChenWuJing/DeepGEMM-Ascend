@@ -207,6 +207,9 @@ public:
         next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
         kNumBufferAlignmentBytes};
 
+    // Shared Linear1 inputs in FP8; used when the routed experts dispatch packed FP4.
+    FP8Buffer shared_l1_acts{next_offset, config.num_shared_experts > 0 ? num_padded_shared_rows : 0, config.hidden};
+
     // Shared Linear2 inputs; Linear1 reads original tokens
     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? num_padded_shared_rows : 0, config.shared_intermediate_hidden};
 

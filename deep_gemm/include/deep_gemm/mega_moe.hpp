@@ -566,11 +566,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         // Select input data and scales
         const uint32_t input_block_idx = is_shared ? pool_block_idx : layout::get_ring_block_idx<workspace>(pool_block_idx);
         const auto input_layout = is_linear1 ?
-            (is_shared ? workspace.input.acts : workspace.routed.l1_acts) :
+            (is_shared ? (kL1Fp4 ? workspace.shared_l1_acts : workspace.input.acts) : workspace.routed.l1_acts) :
             (is_shared ? workspace.shared_l2_acts : workspace.routed.l2_acts);
         const uint64_t input_m_idx = static_cast<uint64_t>(input_block_idx) * BLOCK_M;
         // Per-layer activation packing: Linear1 may be FP4, Linear2 may be FP8/FP4.
-        const uint32_t kInputPack = is_linear1 ? kActPack<kL1Fp4> : kActPack<kL2Fp4>;
+        // The shared Linear1 activation buffer stays FP8 even when the routed experts are packed
+        // FP4, so its row stride must not be halved.
+        const uint32_t kInputPack = (is_shared and is_linear1) ? 1u :
+            (is_linear1 ? kActPack<kL1Fp4> : kActPack<kL2Fp4>);
         const auto input = input_layout.data.get_ptr(buffer, input_m_idx * (num_k / kInputPack));
         const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
 

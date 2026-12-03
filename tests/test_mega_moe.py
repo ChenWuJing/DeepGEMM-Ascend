@@ -82,13 +82,14 @@ class MegaMoECase:
             # Shared experts are kept A8W8 even for the native-FP4 routed path (kernel forces
             # the FP8 operand type for shared tasks), so their weights stay FP8 pairs.
             shared_l1_fp4 = False
-            shared_l2_fp4 = mma_type == 'fp4xfp4'
+            shared_l2_fp4 = False   # shared Linear2 also stays A8W8
             make_l1 = make_npu_fp4 if shared_l1_fp4 else make_npu_fp8
             make_l2 = make_npu_fp4 if shared_l2_fp4 else make_npu_fp8
             self.shared_l1_weights = make_l1((2 * shared_intermediate_hidden, hidden), 24000)
             self.shared_l2_weights = make_l2((hidden, shared_intermediate_hidden), 25000)
+            # Shared weights are always FP8 pairs, so transform them in the FP8 mode.
             self.transformed_shared_l1_weights, self.transformed_shared_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-                self.shared_l1_weights, self.shared_l2_weights, activation=activation, mma_type=mma_type)
+                self.shared_l1_weights, self.shared_l2_weights, activation=activation, mma_type='fp8xfp4')
 
         self.ep_buffer = None
         if with_baseline:

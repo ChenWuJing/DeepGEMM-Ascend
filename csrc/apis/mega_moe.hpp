@@ -101,8 +101,14 @@ static auto get_symm_buffer_size_for_mega_moe(
         auto topk_idx = slice_buffer(buffer, workspace.input.topk_idx.offset, {num_tokens, config.num_topk}, torch::kInt64);
         auto topk_weights = slice_buffer(buffer, workspace.input.topk_weights.offset, {num_tokens, config.num_topk}, torch::kFloat32);
 
-        auto shared_l1_acts = x;
-        auto shared_l1_acts_sf = config.num_shared_experts > 0 ? x_sf : torch::Tensor();
+        // Shared Linear1 keeps an FP8 copy of the activations so its A operand stays A8W8 even
+        // when the routed experts dispatch packed FP4.
+        // Views cover the padded shared rows the kernel actually walks, so callers must fill all
+        // of them (padding rows should be zero).
+        auto shared_l1_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l1_acts.data.offset,
+            {workspace.num_padded_shared_rows, hidden}, torch::kFloat8_e4m3fn) : torch::Tensor();
+        auto shared_l1_acts_sf = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l1_acts.sf.offset,
+            {workspace.num_padded_shared_rows * (hidden / MX_SF_DIVISOR)}, torch::kInt16) : torch::Tensor();
         auto shared_l2_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.data.offset,
             {num_tokens, l2_fp4 ? shared_intermediate_hidden / 2 : shared_intermediate_hidden}, l2_act_dtype) : torch::Tensor();
         // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
@@ -204,10 +210,10 @@ static void run_mega_moe(
         // Shared experts follow the same per-layer mode as their routed GEMM.
         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
                                   workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden,
-                                  0, l1_fp4);
+                                  0, false);   // shared experts stay A8W8
         shared_l2 = check_weights(shared_l2_weights_tuple_opt.value(),
                                   hidden / layout::BLOCK_N, workspace.config.shared_intermediate_hidden,
-                                  0, l2_fp4);
+                                  0, false);
     }
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());

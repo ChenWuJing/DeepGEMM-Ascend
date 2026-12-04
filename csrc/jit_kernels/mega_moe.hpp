@@ -20,6 +20,7 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    bool l1_fp4, l2_fp4;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -43,13 +44,13 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
-        is_low_latency, workspace.num_max_progress_blocks,
+        is_low_latency, args.l1_fp4, args.l2_fp4, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr);
     if (runtime->get_dry_run()) {

@@ -23,67 +23,48 @@ def get_library_root_path():
 
 
 from . import _C
-from ._C import (
-    set_num_sms,
-    get_num_sms,
-    set_npu_arch,
-    get_npu_arch,
-    set_mk_alignment_for_contiguous_layout,
-    get_mk_alignment_for_contiguous_layout,
-    get_theoretical_mk_alignment_for_contiguous_layout,
-    use_deterministic_algorithms,
-    get_deterministic_algorithms,
+
+
+def _optional_names_available(*names):
+    """Bind `_C` symbols that this build may not have compiled in."""
+    import sys
+    module = sys.modules[__name__]
+    for name in names:
+        if hasattr(_C, name):
+            setattr(module, name, getattr(_C, name))
+        else:
+            def _unavailable(*args, __name=name, **kwargs):
+                raise RuntimeError(f'deep_gemm.{__name} is not available in this build: '
+                                   'the ACLNN/cuBLASLt API was excluded at compile time')
+            setattr(module, name, _unavailable)
+
+
+# The verification build excludes the ACLNN/cuBLASLt API and a few kernel families whose
+# headers do not exist in the CANN used for kernel bring-up, so bind them optionally.
+_optional_names_available(
+    'set_num_sms', 'get_num_sms', 'set_npu_arch', 'get_npu_arch',
+    'set_mk_alignment_for_contiguous_layout', 'get_mk_alignment_for_contiguous_layout', 'get_theoretical_mk_alignment_for_contiguous_layout', 'use_deterministic_algorithms',
+    'get_deterministic_algorithms', 'fp8_fp4_gemm_nn', 'fp8_fp4_gemm_tn', 'fp8_fp4_gemm_tt',
+    'm_grouped_fp8_fp4_gemm_nt_contiguous', 'm_grouped_fp8_fp4_gemm_nn_contiguous', 'fp8_gemm_nn', 'fp8_gemm_tn',
+    'fp8_gemm_tt', 'm_grouped_fp8_gemm_nt_contiguous', 'm_grouped_fp8_gemm_nn_contiguous', 'k_grouped_fp8_gemm_nt_contiguous',
+    'k_grouped_fp8_gemm_tn_contiguous', 'batched_symm', 'bf16_gemm_nt', 'bf16_gemm_nn',
+    'bf16_gemm_tn', 'bf16_gemm_tt', 'm_grouped_bf16_gemm_nt_contiguous', 'm_grouped_bf16_gemm_nn_contiguous',
+    'k_grouped_bf16_gemm_tn_contiguous', 'fp8_einsum', 'get_paged_mqa_logits_metadata', 'fp8_fp4_paged_mqa_logits',
+    'get_sparse_mqa_logits_metadata', 'fp8_fp4_sparse_mqa_logits', 'transform_k_grouped_sf_into_required_layout',
 )
 
-# Upstream cuBLASLt API aliases backed by ACLNN
-from ._C import (
-    cublaslt_gemm_nt, cublaslt_gemm_nn,
-    cublaslt_gemm_tn, cublaslt_gemm_tt,
-)
+
+# Upstream cuBLASLt API aliases backed by ACLNN. Builds that exclude the ACLNN API
+# (the CANN version used for kernel verification has no matching headers) simply omit them.
+_optional_names_available('cublaslt_gemm_nt', 'cublaslt_gemm_nn',
+                          'cublaslt_gemm_tn', 'cublaslt_gemm_tt')
+
+_optional_names_available('aclnn_fp8_fp4_gemm_nt', 'aclnn_fp8_fp4_gemm_nn',
+                          'aclnn_fp8_fp4_gemm_tn', 'aclnn_fp8_fp4_gemm_tt',
+                          'aclnn_bf16_gemm_nt', 'aclnn_bf16_gemm_nn',
+                          'aclnn_bf16_gemm_tn', 'aclnn_bf16_gemm_tt')
 
 # DeepGEMM Kernels
-from ._C import (
-    # FP8 FP4 GEMMs
-    fp8_fp4_gemm_nt, fp8_fp4_gemm_nn,
-    fp8_fp4_gemm_tn, fp8_fp4_gemm_tt,
-    m_grouped_fp8_fp4_gemm_nt_contiguous,
-    m_grouped_fp8_fp4_gemm_nn_contiguous,
-    # FP8 GEMMs
-    fp8_gemm_nt, fp8_gemm_nn,
-    fp8_gemm_tn, fp8_gemm_tt,
-    m_grouped_fp8_gemm_nt_contiguous,
-    m_grouped_fp8_gemm_nn_contiguous,
-    k_grouped_fp8_gemm_nt_contiguous,
-    k_grouped_fp8_gemm_tn_contiguous,
-    # ACLNN reference GEMMs
-    aclnn_fp8_fp4_gemm_nt, aclnn_fp8_fp4_gemm_nn,
-    aclnn_fp8_fp4_gemm_tn, aclnn_fp8_fp4_gemm_tt,
-    aclnn_bf16_gemm_nt, aclnn_bf16_gemm_nn,
-    aclnn_bf16_gemm_tn, aclnn_bf16_gemm_tt,
-    # BF16 GEMMs
-    batched_syrk, batched_symm,
-    bf16_gemm_nt, bf16_gemm_nn,
-    bf16_gemm_tn, bf16_gemm_tt,
-    m_grouped_bf16_gemm_nt_contiguous,
-    m_grouped_bf16_gemm_nn_contiguous,
-    k_grouped_bf16_gemm_tn_contiguous,
-    # Einsum kernels
-    einsum,
-    fp8_einsum,
-    # Mega mHC
-    mega_mhc,
-    # Attention kernels
-    fp8_fp4_mqa_logits,
-    get_paged_mqa_logits_metadata,
-    fp8_fp4_paged_mqa_logits,
-    get_sparse_mqa_logits_metadata,
-    fp8_fp4_sparse_mqa_logits,
-    # Mega kernels
-    bf16_mega_gate,
-    # Layout kernels
-    transform_sf_into_required_layout,
-    transform_k_grouped_sf_into_required_layout,
-)
 
 # Public sparse APIs live in deep_gemm: the non-paged functions are re-exported above.
 # Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C
@@ -142,7 +123,11 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
 from .mega import (
     SymmBuffer,
     transform_weights_for_mega_moe,
+    normalize_mma_type,
+    quantize_activations_fp4,
     fp8_fp4_mega_moe,
+    fp4_fp4_mega_moe,
+    fp4_fp4_l1_mega_moe,
 )
 
 # Experimental kernels
@@ -161,7 +146,12 @@ from .locality_domain import (
     destroy_localizer,
 )
 
-# TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+# TileLang kernel implementations (optional: the tilelang runtime is not needed to verify the
+# Ascend mega_moe kernels, and is absent from some bring-up images)
+try:
+    from .tilelang_ops import tf32_hc_prenorm_gemm
+except Exception:  # noqa: BLE001 - any import failure means tilelang is unavailable
+    def tf32_hc_prenorm_gemm(*args, **kwargs):
+        raise RuntimeError('deep_gemm.tf32_hc_prenorm_gemm requires the tilelang runtime')
 
 _C.init(__version__, get_library_root_path())

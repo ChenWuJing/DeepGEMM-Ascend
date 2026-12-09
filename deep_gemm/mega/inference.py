@@ -29,7 +29,7 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None):
-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
+        mma_type = normalize_mma_type(mma_type)
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
         self.num_experts = num_experts
@@ -61,7 +61,7 @@ class SymmBuffer:
         (self.x, self.x_sf, self.topk_idx, self.topk_weights,
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
-         self._expert_recv_count) = slice_input_buffers(self.handle)
+         self._expert_recv_count, self.x4, self.x4_sf) = slice_input_buffers(self.handle)
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
@@ -75,6 +75,7 @@ class SymmBuffer:
         self.l1_acts = self.l1_acts_sf = None
         self.l2_acts = self.l2_acts_sf = None
         self._expert_recv_count = None
+        self.x4 = self.x4_sf = None
 
     @property
     def expert_recv_count(self) -> torch.Tensor:
@@ -85,10 +86,12 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
-    # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
+def _transform_weight_nz(t: torch.Tensor, num_packed_cols: int | None = None) -> torch.Tensor:
+    # Group width in bytes: 32 B is one K64 fractal (the L1 layout FP4 MMA reads), 16 B is one
+    # K32 group (what the AIV0 FP4->FP8 expansion consumes).
+    if num_packed_cols is None:
+        num_packed_cols = 16 if t.dtype == torch.int8 else 32
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -133,10 +136,22 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu',
+    mma_type: str = 'fp8xfp4'
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
+    """Transform routed FP4 or shared FP8 (weight, scale) pairs.
+
+    Three routed configurations, selected per GEMM:
+
+    * ``fp8xfp4``          — both GEMMs take E4M3 activations, so FP4 weights are widened to FP8
+      inside the kernel: NZ tiles plus a +6 FP4 scale exponent bias that cancels the 1/64 widening.
+    * ``fp4xfp4``          — both GEMMs run the native E2M1 MMA: plain row-major packed weights and
+      unbiased scales.
+    * ``fp4xfp4_fp8xfp4``  — Linear1 is native FP4, Linear2 keeps E4M3 activations for accuracy and
+      therefore keeps the widened/NZ weight form.
+    """
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    mma_type = normalize_mma_type(mma_type)
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights
@@ -152,11 +167,83 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
+    # An FP4-activation GEMM consumes plain packed weights; an FP8-activation GEMM still receives
+    # FP4 weights widened to FP8 in the kernel, which needs NZ tiles and the +6 exponent bias
+    l1_native = mma_type != 'fp8xfp4'
+    l2_native = mma_type == 'fp4xfp4'
+    # Native FP4 linears read a 32-byte (K64) fractal layout straight into L1, so their weight
+    # blocks stay contiguous per K-block; the FP8-expanded form keeps the 16-byte groups that
+    # AIV0's FP4->FP8 pass consumes, plus the +6 scale bias.
+    l1_w = _transform_weight_nz(l1_w, 32 if l1_native else None)
+    l2_w = _transform_weight_nz(l2_w, 32 if l2_native else None)
+    if not l1_native and l1_w.dtype == torch.int8:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
+    if not l2_native and l2_w.dtype == torch.int8:
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
+
+
+_FP4_BOUNDARIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+# Canonical MMA modes (aligned with the validated a4w4-native-upstream tree):
+#   fp8xfp4        A8W4 on both GEMMs
+#   fp4xfp4        native FP4 x FP4 on both GEMMs (A4W4)
+#   fp4xfp4_l1     native FP4 x FP4 on Linear1, A8W4 on Linear2
+# `fp4xfp4_fp8xfp4` is kept as an accepted alias of `fp4xfp4_l1`.
+MEGA_MOE_MMA_TYPES = ('fp8xfp4', 'fp4xfp4', 'fp4xfp4_l1')
+_MEGA_MOE_MMA_ALIASES = {'fp4xfp4_fp8xfp4': 'fp4xfp4_l1'}
+
+
+def normalize_mma_type(mma_type: str) -> str:
+    mma_type = _MEGA_MOE_MMA_ALIASES.get(mma_type, mma_type)
+    assert mma_type in MEGA_MOE_MMA_TYPES, \
+        f'Unsupported MegaMoE mma_type {mma_type!r}; expected one of {MEGA_MOE_MMA_TYPES}'
+    return mma_type
+
+
+def _ceil_ue8m0(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """2^ceil(log2(x)) as FP32 plus its UE8M0 exponent byte."""
+    bits = x.abs().float().view(torch.int)
+    exponent = ((bits // 2 ** 23) % 256) + (bits % 2 ** 23).bool().int()
+    exponent = exponent.clamp(1, 254)
+    return (exponent << 23).view(torch.float), exponent.to(torch.uint8)
+
+
+def quantize_activations_fp4(x: torch.Tensor,
+                             x_sf: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Re-quantize routed activations into MXFP4 for ``mma_type='fp4xfp4'``.
+
+    ``x``/``x_sf`` are the same tensors handed to the kernel as ``sym_buffer.x``/``x_sf``. The
+    result fills ``sym_buffer.x4`` (packed E2M1, two values per byte along K) and
+    ``sym_buffer.x4_sf`` (two UE8M0 exponents per int16, low byte covering the lower 32 channels).
+    Rounding matches the in-kernel SwiGLU quantizer and ``tests/generators.py``.
+    """
+    assert x.dim() == 2 and x.size(-1) % 64 == 0, 'MC activation K must be a multiple of 64'
+    values = x.float()
+    if x_sf is not None:
+        assert x_sf.dtype == torch.int16 and x_sf.size(0) == x.size(0)
+        exponents = x_sf.view(torch.uint8).to(torch.int32).reshape(x.size(0), -1, 2)
+        scale = torch.ldexp(torch.ones_like(exponents, dtype=torch.float), exponents - 127)
+        # [T, H/64, 2] -> [T, H/32] -> [T, H]
+        values = values * scale.reshape(x.size(0), -1).repeat_interleave(32, dim=-1)
+
+    groups = values.reshape(x.size(0), -1, 32)
+    amax = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+    _, exponent = _ceil_ue8m0(amax / 6.0)
+    sf_float = torch.ldexp(torch.ones_like(amax), exponent.to(torch.int32) - 127)
+
+    codes = torch.zeros_like(groups, dtype=torch.uint8)
+    for boundary in _FP4_BOUNDARIES:
+        codes += (groups.abs() / sf_float > boundary).to(torch.uint8)
+    codes = codes | (((groups < 0) & (codes != 0)).to(torch.uint8) << 3)
+    codes = codes.reshape(x.size(0), -1)
+
+    packed = (codes[:, ::2] & 0x0F) | ((codes[:, 1::2] & 0x0F) << 4)
+    sf_bytes = exponent.reshape(x.size(0), -1)
+    sf_pairs = sf_bytes[:, ::2].to(torch.int32) | (sf_bytes[:, 1::2].to(torch.int32) << 8)
+    sf_pairs = (sf_pairs - (sf_pairs >= 32768).to(torch.int32) * 65536).to(torch.int16)
+    return packed.contiguous().view(torch.int8), sf_pairs.contiguous()
 
 
 def fp8_fp4_mega_moe(y: torch.Tensor,
@@ -168,6 +255,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      cumulative_local_expert_recv_stats: torch.Tensor | None = None,
                      recipe: tuple[int, int, int] = (1, 1, 32),
                      activation: str = 'swiglu',
+                     mma_type: str = 'fp8xfp4',
                      activation_clamp: float | None = None,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
@@ -179,6 +267,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    mma_type = normalize_mma_type(mma_type)
+    assert mma_type == sym_buffer.mma_type, \
+        f'buffer was built for {sym_buffer.mma_type!r} but the call asks for {mma_type!r}'
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -190,7 +281,32 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         sym_buffer.hidden, sym_buffer.intermediate_hidden, sym_buffer.num_shared_experts,
         recipe,
-        activation, activation_clamp,
+        activation, mma_type, activation_clamp,
         fast_math,
         rms_weight, rms_eps, low_latency
     )
+
+
+def _mega_moe_for_mode(mma_type: str):
+    """Dispatch helper: the wrappers below only pin the MMA mode; the kernel is the same."""
+    ...
+
+
+def fp4_fp4_mega_moe(y: torch.Tensor,
+                     l1_weights: tuple[torch.Tensor, torch.Tensor],
+                     l2_weights: tuple[torch.Tensor, torch.Tensor],
+                     sym_buffer: 'SymmBuffer',
+                     *args, **kwargs) -> None:
+    """Native FP4 x FP4 on both GEMMs (A4W4). Requires a ``mma_type='fp4xfp4'`` buffer."""
+    assert sym_buffer.mma_type == 'fp4xfp4', 'fp4_fp4_mega_moe requires a fp4xfp4 SymmBuffer'
+    fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, *args, mma_type='fp4xfp4', **kwargs)
+
+
+def fp4_fp4_l1_mega_moe(y: torch.Tensor,
+                        l1_weights: tuple[torch.Tensor, torch.Tensor],
+                        l2_weights: tuple[torch.Tensor, torch.Tensor],
+                        sym_buffer: 'SymmBuffer',
+                        *args, **kwargs) -> None:
+    """Linear1 native FP4 x FP4, Linear2 A8W4. Requires a ``mma_type='fp4xfp4_l1'`` buffer."""
+    assert sym_buffer.mma_type == 'fp4xfp4_l1', 'fp4_fp4_l1_mega_moe requires a fp4xfp4_l1 SymmBuffer'
+    fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, *args, mma_type='fp4xfp4_l1', **kwargs)

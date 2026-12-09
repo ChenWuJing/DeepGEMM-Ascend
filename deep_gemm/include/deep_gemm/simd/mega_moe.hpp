@@ -35,6 +35,51 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
     }
 }
 
+// FP4 -> FP8 NZ written straight into the L1B layout for one kNumRows x kNumCols slab.
+// Rows map to the GEMM N dimension; the extra padded row makes every fractal 32 B-aligned, which
+// is what copy_l1_to_l0b expects for a sub-slab. Values are divided by 64, the weight SFs carry
+// the compensating +6 exponent bias (same convention as vf_cast_fp4_to_fp8_scaled).
+template <uint32_t kNumRows, uint32_t kNumCols>
+__simd_vf__ inline void vf_fp4_to_fp8_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t kNumPackedCols = kNumCols / 2;
+    constexpr uint32_t kNumPaddedRows = kNumRows + 1;
+    constexpr uint32_t kNumPackedColsPerVector = sizeof(vector_int8_t) / 2;   // two FP4 per byte
+    constexpr uint32_t kNumVectorsPerRow = kNumPackedCols / kNumPackedColsPerVector;
+    constexpr uint32_t kNumRowsPerPass = 4;
+    static_assert(kNumPackedCols % kNumPackedColsPerVector == 0 and kNumRows % kNumRowsPerPass == 0);
+
+    const auto mask = asc_create_mask_b8(PAT_ALL);
+    vector_int8_t shift_right, shift_left, fp8_mask;
+    asc_duplicate_scalar(shift_right, static_cast<int8_t>(2));
+    asc_duplicate_scalar(reinterpret_cast<vector_uint16_t&>(shift_left), uint16_t{4});  // 4, 0 alternating
+    asc_duplicate_scalar(fp8_mask, static_cast<int8_t>(0x9c));                          // sign + payload
+
+    auto src_ptr = reinterpret_cast<__ubuf__ int8_t*>(src);
+    constexpr uint32_t kNumVectors = kNumVectorsPerRow * kNumRowsPerPass;
+    __ubuf__ uint8_t* dst_ptrs[kNumVectors];
+    #pragma unroll
+    for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++ vector_idx)
+        dst_ptrs[vector_idx] = dst
+            + vector_idx % kNumVectorsPerRow * kNumPaddedRows * 2 * kNumPackedColsPerVector
+            + vector_idx / kNumVectorsPerRow * get_frac_k<uint8_t>();
+
+    for (uint32_t row_idx = 0; row_idx < kNumRows; row_idx += kNumRowsPerPass) {
+        vector_int8_t values[kNumVectors];
+        #pragma unroll
+        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++ vector_idx) {
+            asc_loadalign_upsample_postupdate(values[vector_idx], src_ptr, kNumPackedColsPerVector);
+            asc_shiftleft(values[vector_idx], values[vector_idx], shift_left, mask);
+            asc_shiftright(values[vector_idx], values[vector_idx], shift_right, mask);
+            asc_and(values[vector_idx], values[vector_idx], fp8_mask, mask);
+        }
+        #pragma unroll
+        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++ vector_idx)
+            asc_storealign_postupdate(dst_ptrs[vector_idx],
+                                      reinterpret_cast<vector_uint8_t&>(values[vector_idx]),
+                                      kNumPaddedRows, kNumRowsPerPass, mask);
+    }
+}
+
 // Linear1 epilogue: SwiGLU and FP8 quantization
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,

@@ -91,14 +91,15 @@ class MegaMoECase:
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
                  with_baseline=True, base=None, rms_norm=False,
-                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform'):
+                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', mma_type='fp8xfp4'):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
+        self.mma_type = mma_type
         self.buffer = deep_gemm.SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-            num_shared_experts=num_shared_experts, base=base)
+            num_shared_experts=num_shared_experts, base=base, mma_type=mma_type)
         # Match the BF16 clamp consumed by the fused kernel
         self.activation_clamp = torch.tensor(activation_clamp, dtype=torch.bfloat16, device='cpu').item()
         self.rms_eps, self.out_dtype = rms_eps, out_dtype
@@ -107,7 +108,7 @@ class MegaMoECase:
         self.l1_weights = make_npu_fp4((num_experts_per_rank, 2 * intermediate_hidden, hidden), 20000 + rank_idx)
         self.l2_weights = make_npu_fp4((num_experts_per_rank, hidden, intermediate_hidden), 21000 + rank_idx)
         self.transformed_l1_weights, self.transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-            self.l1_weights, self.l2_weights)
+            self.l1_weights, self.l2_weights, mma_type=mma_type)
         self.shared_l1_weights = self.shared_l2_weights = None
         self.transformed_shared_l1_weights = self.transformed_shared_l2_weights = None
         if num_shared_experts:
@@ -115,7 +116,7 @@ class MegaMoECase:
             self.shared_l1_weights = make_npu_fp8((2 * shared_intermediate_hidden, hidden), 24000)
             self.shared_l2_weights = make_npu_fp8((hidden, shared_intermediate_hidden), 25000)
             self.transformed_shared_l1_weights, self.transformed_shared_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-                self.shared_l1_weights, self.shared_l2_weights)
+                self.shared_l1_weights, self.shared_l2_weights, mma_type='fp8xfp4')
 
         self.ep_buffer = None
         if with_baseline:
@@ -163,7 +164,11 @@ class MegaMoECase:
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
-        deep_gemm.fp8_fp4_mega_moe(
+        entry = {'fp8xfp4': deep_gemm.fp8_fp4_mega_moe,
+                 'fp4xfp4': getattr(deep_gemm, 'fp4_fp4_mega_moe', None),
+                 'fp4xfp4_l1': getattr(deep_gemm, 'fp4_fp4_l1_mega_moe', None)}[self.mma_type]
+        assert entry is not None, f'entry point missing for mma_type={self.mma_type}'
+        entry(
             out, self.transformed_l1_weights, self.transformed_l2_weights, self.buffer,
             shared_l1_weights=self.transformed_shared_l1_weights,
             shared_l2_weights=self.transformed_shared_l2_weights,
@@ -339,7 +344,7 @@ def test(local_rank, args):
     # In the Cartesian test matrix, break aligned-size ties by every progress-capacity dimension
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
-                                topk, hidden, intermediate, num_shared_experts=shared)
+                                topk, hidden, intermediate, num_shared_experts=shared, mma_type=args.mma_type)
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -350,12 +355,12 @@ def test(local_rank, args):
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
                            base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
-                           out_dtype=getattr(torch, args.out_dtype))
+                           out_dtype=getattr(torch, args.out_dtype), mma_type=args.mma_type)
         def prepare(num_tokens):
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=base)
+                hidden, intermediate_hidden, num_shared_experts=shared, base=base, mma_type=args.mma_type)
             case.create_inputs(num_tokens)
 
         try:
@@ -377,7 +382,7 @@ def test(local_rank, args):
                 case_idx += 1
                 routing_tag = f' | routing={args.routing}' if args.routing != 'uniform' else ''
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
-                          f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
+                          f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag} | mma={args.mma_type}')
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
@@ -428,6 +433,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--mma-type', choices=('fp8xfp4', 'fp4xfp4', 'fp4xfp4_l1'), default='fp8xfp4',
+                        help='routed activation/weight mode: A8W4, native A4W4, or native L1 + FP8 L2')
     args = parser.parse_args()
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:

@@ -273,6 +273,11 @@ def flush_l2_cache():
         _ascendcl = AscendCL()
     # aclrtDeviceL2CacheFlush is host-synchronous and does not wait for queued stream work.
     torch.npu.synchronize()
+    import os
+    if os.environ.get('DG_SKIP_L2_FLUSH') == '1':
+        # Some container/driver combinations reject aclrtDeviceL2CacheFlush (ACL 207000);
+        # the fused-kernel timing stays comparable, only the pre-iteration flush is skipped.
+        return
     _ascendcl.flush_l2_cache(None)
 
 

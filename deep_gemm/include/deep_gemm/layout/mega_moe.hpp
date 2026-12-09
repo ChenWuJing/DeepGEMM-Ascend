@@ -184,17 +184,22 @@ private:
 #endif
 
 public:
+    // `k_pack` = 1 stores one byte per element (E4M3); 2 stores packed E2M1 pairs along K.
+    // SF granularity is 32 elements for both dtypes, so the SF layout is pack-invariant.
     struct FP8Buffer {
         Buffer<fp8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
-            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
+        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols,
+                                       uint32_t k_pack = 1):
+            data{offset, num_rows * num_cols / k_pack, kNumBufferAlignmentBytes},
             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
     };
 
     Config config;
     uint32_t num_max_progress_blocks;
+    // Routed activation dtype per GEMM: FP4 (packed E2M1) selects the native FP4xFP4 MMA
+    bool l1_fp4, l2_fp4;
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -226,10 +231,13 @@ public:
 
     struct {
         FP8Buffer acts;
+        // Linear1 routed activations: same tokens as `acts`, quantized to MXFP4 by the caller
+        FP8Buffer acts4;
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
         .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
+        .acts4 = {next_offset, l1_fp4 ? config.num_max_tokens_per_rank : 0, config.hidden, 2},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
@@ -244,12 +252,15 @@ public:
         // Input SF is token-major; quantized Linear2 SF is K-major within each M-block
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
+        Buffer<bf16_t> epilogue_stage;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, l1_fp4 ? 2u : 1u},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, l2_fp4 ? 2u : 1u},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
+        // Linear1 epilogue staging: the SIMT quantizer reads this instead of the UB tile
+        .epilogue_stage = {next_offset, 2 * BLOCK_M / 2 * BLOCK_N, kNumBufferAlignmentBytes},
     };
 
     // One BF16 slot per route, plus one combined shared slot
@@ -266,8 +277,11 @@ public:
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
-        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()) {}
+    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0,
+                                   bool l1_fp4 = false, bool l2_fp4 = false):
+        config(config),
+        num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
+        l1_fp4(l1_fp4), l2_fp4(l2_fp4) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout
